@@ -1,0 +1,224 @@
+{
+  "name": "Gate: Start",
+  "nodes": [
+    {
+      "id": "note",
+      "name": "Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        60
+      ],
+      "parameters": {
+        "content": "## Gate: Start\nGitHub sends every pull request event here. The runner checks the signature and gives a token. Then this workflow creates the **Quality Gate** check (in progress) on the PR and asks the runner to scan. The result arrives later in **Gate: Finish**.\n\nSet the **Gate Runner** credential (Header Auth: name `X-Runner-Secret`, value = your RUNNER_SECRET) on *Verify Event* and *Start Scan*.",
+        "width": 1180,
+        "height": 170
+      }
+    },
+    {
+      "id": "github-webhook",
+      "name": "GitHub Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "gate-github",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gate-github",
+        "responseMode": "onReceived",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "verify-event",
+      "name": "Verify Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/github/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Hub-Signature-256",
+              "value": "={{ $json.headers['x-hub-signature-256'] }}"
+            },
+            {
+              "name": "X-GitHub-Event",
+              "value": "={{ $json.headers['x-github-event'] }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "data",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_GATE_RUNNER_CREDENTIAL",
+          "name": "Gate Runner"
+        }
+      }
+    },
+    {
+      "id": "is-pr-to-scan",
+      "name": "Is PR To Scan",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "is-pr-to-scan-c",
+              "leftValue": "={{ $json.relevant }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "create-check",
+      "name": "Create Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.github.com/repos/{{ $json.owner }}/{{ $json.repo }}/check-runs",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: 'Quality Gate', head_sha: $json.headSha, status: 'in_progress', started_at: $now.toUTC().toISO(), output: { title: 'Scanning…', summary: 'The code analysis tools are running. This usually takes a few minutes.' } }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "start-scan",
+      "name": "Start Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/scan",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ cloneUrl: $('Verify Event').item.json.cloneUrl, token: $('Verify Event').item.json.token, headSha: $('Verify Event').item.json.headSha, baseSha: $('Verify Event').item.json.baseSha, callbackUrl: 'http://127.0.0.1:5678/webhook/gate-finish', meta: { owner: $('Verify Event').item.json.owner, repo: $('Verify Event').item.json.repo, prNumber: $('Verify Event').item.json.prNumber, headSha: $('Verify Event').item.json.headSha, installationId: $('Verify Event').item.json.installationId, checkRunId: $json.id } }) }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_GATE_RUNNER_CREDENTIAL",
+          "name": "Gate Runner"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "GitHub Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Event": {
+      "main": [
+        [
+          {
+            "node": "Is PR To Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is PR To Scan": {
+      "main": [
+        [
+          {
+            "node": "Create Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Check": {
+      "main": [
+        [
+          {
+            "node": "Start Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

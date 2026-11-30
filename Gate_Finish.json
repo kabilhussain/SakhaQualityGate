@@ -1,0 +1,364 @@
+{
+  "name": "Gate: Finish",
+  "nodes": [
+    {
+      "id": "note",
+      "name": "Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        60
+      ],
+      "parameters": {
+        "content": "## Gate: Finish\nThe runner calls this when a scan ends. **Gate Rules** decides pass / fail (edit the rules there). Then the **Quality Gate** check on the PR is completed and one PR comment is created or updated.\n\nSet the **Gate Runner** credential on *Runner Callback* and *Get Token*.",
+        "width": 1620,
+        "height": 170
+      }
+    },
+    {
+      "id": "runner-callback",
+      "name": "Runner Callback",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "gate-finish",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_GATE_RUNNER_CREDENTIAL",
+          "name": "Gate Runner"
+        }
+      },
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gate-finish",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "gate-rules",
+      "name": "Gate Rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Gate rules. Input: the runner's callback. Output: the check result and the PR comment.\nconst cb = $json.body || $json;\nconst meta = cb.meta || {};\nconst r = cb.result || {};\nconst MARKER = '<!-- sakha-quality-gate -->';\nconst sevRank = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };\nconst icon = { critical: '🔴', high: '🟠', medium: '🟡', low: '⚪', info: '⚪' };\nconst esc = s => String(s || '').replace(/\\|/g, '\\\\|').replace(/[\\r\\n]+/g, ' ').slice(0, 160);\n\nconst findings = r.findings || [];\n// With a base commit, only what the pull request added counts. Without one, everything counts.\nconst scope = r.comparedWithBase ? findings.filter(f => f.isNew) : findings;\nconst high = f => sevRank[f.severity] >= 3;\n\n// ---- The rules. Change them here. ----\nconst rules = [\n  { name: 'No new critical or high vulnerabilities', hits: scope.filter(f => f.category === 'vulnerability' && high(f)) },\n  { name: 'No new secrets',                          hits: scope.filter(f => f.category === 'secret') },\n  { name: 'No new critical or high dependency issues', hits: scope.filter(f => f.category === 'dependency' && high(f)) },\n];\nconst failedRules = rules.filter(x => x.hits.length);\nconst toolErrors = [...(r.tools || []).filter(t => t.status === 'error'), ...(r.baseToolErrors || []).map(t => ({ tool: t + ' on the base commit', error: 'failed' }))];\n\nlet conclusion, title;\nif (cb.status !== 'done') { conclusion = 'neutral'; title = 'Scan could not run'; }\nelse if (failedRules.length) { conclusion = 'failure'; title = `Failed: ${failedRules.reduce((n, x) => n + x.hits.length, 0)} blocking finding(s)`; }\nelse if (toolErrors.length) { conclusion = 'neutral'; title = 'Incomplete: a tool did not run'; }\nelse { conclusion = 'success'; title = scope.length ? `Passed (${scope.length} new non-blocking finding(s))` : 'Passed'; }\n\nconst head = { success: '✅ Quality Gate passed', failure: '❌ Quality Gate failed', neutral: '⚠️ Quality Gate incomplete' }[conclusion];\nconst lines = [];\nif (cb.status !== 'done') lines.push(`The scan did not finish: ${esc(cb.error) || 'unknown reason'}`);\nelse {\n  lines.push('| Rule | Result |', '|---|---|');\n  for (const x of rules) lines.push(`| ${x.name} | ${x.hits.length ? '❌ ' + x.hits.length + ' found' : '✅'} |`);\n  const c = r.counts || {};\n  lines.push('', r.comparedWithBase\n    ? `**${c.new || 0}** new, **${c.fixed || 0}** fixed, ${c.total || 0} in total on this branch. Only new findings count for the gate.`\n    : `**${c.total || 0}** findings. There was no base commit to compare with, so all of them count.`);\n  if (toolErrors.length) lines.push('', '**Tools that did not run:** ' + toolErrors.map(t => `${t.tool} (${esc(t.error)})`).join('; '));\n}\nconst summary = lines.join('\\n');\n\nconst sorted = [...scope].sort((a, b) => (sevRank[b.severity] - sevRank[a.severity]) || String(a.file).localeCompare(String(b.file)));\nconst table = (list, max) => {\n  if (!list.length) return '';\n  const rows = list.slice(0, max).map(f => {\n    const where = f.category === 'dependency' ? [f.package, f.installed].filter(Boolean).join(' ') + (f.fixedIn ? ' → ' + f.fixedIn : '') : `${f.file || ''}${f.line ? ':' + f.line : ''}`;\n    return `| ${icon[f.severity] || ''} ${f.severity} | ${f.category} | \\`${esc(where)}\\` | ${esc(f.message)} | ${(f.tools || []).join(', ')} |`;\n  });\n  return ['| Severity | Type | Where | Problem | Found by |', '|---|---|---|---|---|', ...rows,\n    list.length > max ? `\\n…and ${list.length - max} more.` : ''].join('\\n');\n};\nconst blocking = failedRules.flatMap(x => x.hits);\nconst toolLine = (r.tools || []).filter(t => t.status !== 'skipped').map(t => `${t.tool}: ${t.status === 'ok' ? t.findings : 'error'}`).join(' · ');\n\nconst text = [sorted.length ? `### ${r.comparedWithBase ? 'New findings' : 'Findings'}\\n\\n` + table(sorted, 150) : '', toolLine ? `\\nTools: ${toolLine}. Scan time ${r.durationSec || 0}s.` : ''].join('\\n').slice(0, 60000);\n\nconst comment = [MARKER, `## ${head}`, '', summary,\n  blocking.length ? '\\n### Blocking findings\\n\\n' + table(blocking.sort((a, b) => sevRank[b.severity] - sevRank[a.severity]), 20) : '',\n  toolLine ? `\\n<sub>Commit ${String(meta.headSha || r.headSha || '').slice(0, 8)} · ${toolLine} · ${r.durationSec || 0}s · full list in the Quality Gate check</sub>` : '',\n].join('\\n').slice(0, 60000);\n\nreturn [{ json: { conclusion, title, summary, text, comment, marker: MARKER, meta, counts: r.counts || {} } }];\n"
+      }
+    },
+    {
+      "id": "get-token",
+      "name": "Get Token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/github/token",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ installationId: $json.meta.installationId }) }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_GATE_RUNNER_CREDENTIAL",
+          "name": "Gate Runner"
+        }
+      }
+    },
+    {
+      "id": "finish-check",
+      "name": "Finish Check",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.github.com/repos/{{ $('Gate Rules').item.json.meta.owner }}/{{ $('Gate Rules').item.json.meta.repo }}/check-runs/{{ $('Gate Rules').item.json.meta.checkRunId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Get Token').item.json.token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 'completed', conclusion: $('Gate Rules').item.json.conclusion, completed_at: $now.toUTC().toISO(), output: { title: $('Gate Rules').item.json.title, summary: $('Gate Rules').item.json.summary, text: $('Gate Rules').item.json.text || undefined } }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "list-comments",
+      "name": "List Comments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.github.com/repos/{{ $('Gate Rules').item.json.meta.owner }}/{{ $('Gate Rules').item.json.meta.repo }}/issues/{{ $('Gate Rules').item.json.meta.prNumber }}/comments?per_page=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Get Token').item.json.token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "find-comment",
+      "name": "Find Comment",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Look for the gate's earlier comment on this pull request, so it is updated instead of repeated.\nconst marker = $('Gate Rules').first().json.marker;\nconst list = Array.isArray($json.body) ? $json.body : [];\nconst mine = list.find(c => String(c.body || '').includes(marker));\nreturn [{ json: { hasComment: !!mine, commentId: mine ? mine.id : null } }];"
+      }
+    },
+    {
+      "id": "has-comment",
+      "name": "Has Comment",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "has-comment-c",
+              "leftValue": "={{ $json.hasComment }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "update-comment",
+      "name": "Update Comment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        200
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.github.com/repos/{{ $('Gate Rules').item.json.meta.owner }}/{{ $('Gate Rules').item.json.meta.repo }}/issues/comments/{{ $json.commentId }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Get Token').item.json.token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ body: $('Gate Rules').item.json.comment }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "create-comment",
+      "name": "Create Comment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.github.com/repos/{{ $('Gate Rules').item.json.meta.owner }}/{{ $('Gate Rules').item.json.meta.repo }}/issues/{{ $('Gate Rules').item.json.meta.prNumber }}/comments",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Get Token').item.json.token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ body: $('Gate Rules').item.json.comment }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Runner Callback": {
+      "main": [
+        [
+          {
+            "node": "Gate Rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gate Rules": {
+      "main": [
+        [
+          {
+            "node": "Get Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Token": {
+      "main": [
+        [
+          {
+            "node": "Finish Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finish Check": {
+      "main": [
+        [
+          {
+            "node": "List Comments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Comments": {
+      "main": [
+        [
+          {
+            "node": "Find Comment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Comment": {
+      "main": [
+        [
+          {
+            "node": "Has Comment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Comment": {
+      "main": [
+        [
+          {
+            "node": "Update Comment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Comment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}

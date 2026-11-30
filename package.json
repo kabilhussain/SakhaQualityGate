@@ -1,0 +1,19 @@
+{
+  "name": "sakha-quality-gate",
+  "version": "1.0.0",
+  "description": "Sakha Quality Gate: GitHub App webhook, scan queue, gate rules and web UI in one Node process",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "scan": "node scan.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.0.0",
+    "express": "^5.1.0",
+    "yaml": "^2.9.1"
+  }
+}

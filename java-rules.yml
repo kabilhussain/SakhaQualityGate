@@ -1,0 +1,86 @@
+# Your own Semgrep rules. Every scan uses them, next to Semgrep's public rule packs.
+# metadata.category decides the type in the report:
+#   security -> Vulnerability, correctness -> Bug, anything else -> Code smell
+# severity: ERROR -> high, WARNING -> medium, INFO -> low
+rules:
+  - id: spring-field-injection
+    languages: [java]
+    severity: WARNING
+    message: Field injection with @Autowired. Use constructor injection instead.
+    metadata:
+      category: maintainability
+    patterns:
+      - pattern: |
+          @Autowired
+          $TYPE $FIELD;
+      - pattern-not-inside: |
+          $RET $METHOD(...) { ... }
+
+  - id: hardcoded-password
+    languages: [java]
+    severity: ERROR
+    message: Hard-coded password. Move it to configuration or a secret store, and rotate it.
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+    pattern-either:
+      - pattern: $X.password("...")
+      - patterns:
+          - pattern-either:
+              - pattern: $T $NAME = "...";
+              - pattern: $NAME = "...";
+          - metavariable-regex:
+              metavariable: $NAME
+              regex: (?i).*(password|passwd|pwd|secret).*
+
+  - id: jpa-annotations-on-fields-and-getters
+    languages: [java]
+    severity: WARNING
+    message: JPA annotations on both fields and getters. Annotate either fields or getters, not both.
+    metadata:
+      category: correctness
+    patterns:
+      - pattern: |
+          @Entity
+          class $C { ... }
+      - pattern-either:
+          - pattern-inside: |
+              class $C {
+                ...
+                @$A1(...)
+                $FT $F;
+                ...
+                @$A2(...)
+                $RT $GET() { ... }
+                ...
+              }
+          - pattern-inside: |
+              class $C {
+                ...
+                @$A1
+                $FT $F;
+                ...
+                @$A2
+                $RT $GET() { ... }
+                ...
+              }
+      - metavariable-regex:
+          metavariable: $A1
+          regex: ^(Id|Column|ManyToMany|OneToMany|ManyToOne|OneToOne|JoinColumn|JoinTable|GeneratedValue)$
+      - metavariable-regex:
+          metavariable: $A2
+          regex: ^(Id|Column|ManyToMany|OneToMany|ManyToOne|OneToOne|JoinColumn|JoinTable|GeneratedValue)$
+
+  - id: action-not-pinned-to-sha
+    languages: [yaml]
+    severity: WARNING
+    message: GitHub Action is not pinned to a full commit SHA. Pin it, e.g. actions/checkout@<40-character SHA>.
+    metadata:
+      category: security
+    paths:
+      include: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+    patterns:
+      - pattern: "uses: $ACTION"
+      - metavariable-regex:
+          metavariable: $ACTION
+          regex: ^(?!\./)(?!docker://)(?!.*@[0-9a-f]{40}$).+
